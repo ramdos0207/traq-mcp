@@ -132,7 +132,7 @@ func TestSession(t *testing.T) {
 func TestAuth(t *testing.T) {
 	c := mockClient(t)
 	secret := strings.Repeat("x", 40)
-	handler := httpHandler(c, []key{{sha256.Sum256([]byte(secret)), true}}, false)
+	handler := httpHandler(c, []key{{sha256.Sum256([]byte(secret)), true}}, false, nil)
 	for _, test := range []struct {
 		token, origin string
 		code          int

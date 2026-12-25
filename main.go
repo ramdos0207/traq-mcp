@@ -24,7 +24,19 @@ var version = "dev"
 
 func main() {
 	listen := flag.String("listen", "", "serve Streamable HTTP on this address instead of stdio")
+	pair := flag.Bool("chatgpt-code", false, "issue a single-use ChatGPT connection code valid for 5 minutes")
+	revoke := flag.Bool("chatgpt-revoke", false, "revoke all ChatGPT grants and pending requests")
 	flag.Parse()
+	if *pair || *revoke {
+		cmd := "pair"
+		if *revoke {
+			cmd = "revoke"
+		}
+		if err := chatGPTAdmin(os.Getenv("MCP_OAUTH_DIR"), cmd); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if err := run(ctx, *listen); err != nil {
@@ -76,7 +88,15 @@ func run(ctx context.Context, listen string) error {
 		return newServer(api, readOnly).Run(ctx, &mcp.StdioTransport{})
 	}
 
-	srv := &http.Server{Addr: listen, Handler: httpHandler(api, keys, readOnly),
+	var oauth *chatGPT
+	if issuer, dir := os.Getenv("MCP_PUBLIC_ORIGIN"), os.Getenv("MCP_OAUTH_DIR"); issuer != "" || dir != "" {
+		oauth, err = openChatGPT(dir, issuer, api.origin+"/users/"+api.me, readOnly)
+		if err != nil {
+			return err
+		}
+		defer oauth.close()
+	}
+	srv := &http.Server{Addr: listen, Handler: httpHandler(api, keys, readOnly, oauth),
 		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 20 * time.Second,
 		WriteTimeout: 65 * time.Second, IdleTimeout: 90 * time.Second, MaxHeaderBytes: 32 << 10}
 	done := make(chan error, 1)
@@ -128,7 +148,7 @@ func loadKeys(botToken string) ([]key, error) {
 	return keys, nil
 }
 
-func httpHandler(api *client, keys []key, readOnly bool) http.Handler {
+func httpHandler(api *client, keys []key, readOnly bool, oauth *chatGPT) http.Handler {
 	reader := newServer(api, true)
 	writer := reader
 	if !readOnly {
@@ -142,6 +162,17 @@ func httpHandler(api *client, keys []key, readOnly bool) http.Handler {
 	limit := rate.NewLimiter(8, 32)
 	slots := make(chan struct{}, 6)
 	mux := http.NewServeMux()
+	var chatRead, chatWrite http.Handler
+	challenge := `Bearer realm="traq-mcp"`
+	if oauth != nil {
+		chatRead = stream(serverFor(api, true, true))
+		chatWrite = chatRead
+		if !readOnly {
+			chatWrite = stream(serverFor(api, false, true))
+		}
+		oauth.routes(mux)
+		challenge += `, resource_metadata="` + oauth.issuer + `/.well-known/oauth-protected-resource/mcp", scope="traq offline_access"`
+	}
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNoContent) })
 	mux.HandleFunc("/mcp", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
@@ -160,8 +191,16 @@ func httpHandler(api *client, keys []key, readOnly bool) http.Handler {
 				}
 			}
 		}
+		if h == nil && oauth != nil {
+			if ro, ok := oauth.access(value); ok {
+				h = chatWrite
+				if ro {
+					h = chatRead
+				}
+			}
+		}
 		if h == nil || !strings.EqualFold(scheme, "Bearer") || len(r.Header.Values("Authorization")) != 1 {
-			w.Header().Set("WWW-Authenticate", `Bearer realm="traq-mcp"`)
+			w.Header().Set("WWW-Authenticate", challenge)
 			http.Error(w, "authentication required", http.StatusUnauthorized)
 			return
 		}

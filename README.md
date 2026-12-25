@@ -46,6 +46,17 @@ Resources は `traq://users/me` と `traq://{種類}/{UUID}` 形式で、種類�
 
 [カスタムコネクタの追加](https://support.claude.com/en/articles/11175166-get-started-with-custom-connectors-using-remote-mcp) で URL を入力し、サインイン方法を **API key**、送信方法を **Authorization: Bearer** にしてキーの値だけを貼り付けます。組織で共有すると同じ Bot 権限を共有するため、個人用コネクタとして登録してください。
 
+### ChatGPT
+
+管理者が後述の OAuth を有効にしたサーバーに接続できます。
+
+1. ChatGPT の **Plugins → ＋ → Add custom MCP server** で HTTPS の `/mcp` URL を入力します。以前の画面では **設定 → アプリ → 作成** から追加します。
+2. 認証は **OAuth**、登録方式の選択肢がある場合は **Dynamic Client Registration（DCR）** を選びます。クライアント ID やシークレットの手入力は不要です。
+3. 自分で開始した接続の承認画面でサーバーのドメインを確認します。管理者が発行する5分間有効の使い切りコードを入力し、読み取り専用（初期値）か読み書きかを選びます。Bot のトークンや固定キーは入力しません。
+4. 検出されたツールを確認し、チャットで「traQ Bot の get_me で接続中の Bot 名と権限を確認して」と依頼します。権限変更後は再接続してツール一覧を更新します。
+
+利用可能な機能や追加権限はプランやワークスペースに依存します。[ChatGPT の接続ガイド](https://help.openai.com/en/articles/12584461-connecting-custom-mcp-servers-in-chatgpt) と [OAuth の仕様](https://developers.openai.com/plugins/build/auth) を参照してください。
+
 ### Claude Code
 
 環境変数 `TRAQ_MCP_KEY` を設定してから、以下の設定を `.mcp.json` に追加します。URL は実際のものに置き換えます。
@@ -114,7 +125,7 @@ traq-client -export -dm '@login' -since -7d -out ./conversation.md
 
 ## サーバーを起動する
 
-Go 1.25 以上を使います。traQ の Bot 管理画面から取得したアクセストークンを使い、Bot のイベント購読や受信サーバーは不要です。起動時に `/users/me` で Bot かどうかを確認します。
+Go 1.26 以上を使います。traQ の Bot 管理画面から取得したアクセストークンを使い、Bot のイベント購読や受信サーバーは不要です。起動時に `/users/me` で Bot かどうかを確認します。
 
 ```sh
 go build -o bin/traq-mcp .
@@ -138,6 +149,8 @@ set +a
 | `MCP_CLAUDE_KEY`, `MCP_LOCAL_KEY` | それぞれ独立した読み書き用キー |
 | `MCP_READ_KEY` | 読み取り用キー。書き込みツールは登録されない |
 | `MCP_READ_ONLY` | `true` で全接続を読み取り専用に固定 |
+| `MCP_PUBLIC_ORIGIN` | ChatGPT 用の外部 HTTPS オリジン（例 `https://mcp.example.org`）。パスや末尾のスラッシュを含めない |
+| `MCP_OAUTH_DIR` | ChatGPT 用の書き込み可能な永続ディレクトリの絶対パス。上の設定と組み合わせて有効化 |
 
 HTTP ではキーが最低1つ必要です。`openssl rand -hex 32` などで用途ごとに別々に生成します。URL やソースには含めません。外部公開時には HTTPS のリバースプロキシを前段に置きます。`/healthz` は認証不要で 204 を返し、`/mcp` は認証なしで 401 になります。
 
@@ -146,6 +159,17 @@ docker run --rm --read-only --env-file .env -p 127.0.0.1:8080:8080 ghcr.io/ramdo
 ```
 
 GitHub Actions は main 更新時に linux/amd64 と linux/arm64 向けのイメージを GHCR に配布します。運用時は digest を固定してください。
+
+## ChatGPT の認可を管理する
+
+上記の2変数を設定し、HTTP サーバーを単一プロセスで起動します。リバースプロキシは `/.well-known/` と `/oauth/` も同じサーバーへ転送してください。コンテナでは UID 10001 が書き込める専用ボリュームをマウントします。認可の管理コマンドは同じ環境で実行し、ローカルの Unix ソケット経由で接続します。
+
+```sh
+./bin/traq-mcp -chatgpt-code     # 新しいコードを1つ発行。以前の未使用コードは無効
+./bin/traq-mcp -chatgpt-revoke   # ChatGPT の全認可と承認待ちを失効
+```
+
+個人用の Bot を想定し、接続先は ChatGPT のコールバックだけに限定しています。PKCE（S256）を必須とし、クライアントごとに最新の認可を保持します。アクセストークンは1時間、更新トークンは最終発行から90日間有効で、更新時に交換します。認可は traQ の接続先と Bot ID に紐付きます。DB に固定キーやトークンの平文は保存しません。承認待ちと使い切りコードは再起動で無効になります。管理コマンドは Claude・ローカル用の固定キーに影響しません。
 
 ## Bot イベント
 
