@@ -108,6 +108,7 @@ set +a
 | `TRAQ_BOT_TOKEN` | 必須。Bot の Access Token |
 | `TRAQ_ORIGIN` | 既定は `https://q.trap.jp`。`/api/v3` を付けない |
 | `TRAQ_BOT_ID` | 任意。Bot 管理画面の Bot ID。設定した場合のみ参加・退出ツールを追加 |
+| `TRAQ_FILE_HOST` | ファイル本体の 302 応答で許可する HTTPS ホスト名。q.trap.jp は標準の配信先に対応。他のインスタンスは指定時のみ許可。配信先に Bot トークンは送信しません。 |
 | `TRAQ_EVENTS` | `true` で WebSocket モードの Bot イベントを受信。既定は無効 |
 | `MCP_CLAUDE_KEY`, `MCP_LOCAL_KEY` | それぞれ独立した読み書き用キー |
 | `MCP_READ_KEY` | 読み取り用キー。書き込みツールは登録されない |

@@ -37,6 +37,10 @@ func run(ctx context.Context, listen string) error {
 	if err != nil {
 		return err
 	}
+	api.fileHost = os.Getenv("TRAQ_FILE_HOST")
+	if api.fileHost == "" && api.origin == "https://q.trap.jp" {
+		api.fileHost = "traq.s3.ap-northeast-1.wasabisys.com"
+	}
 	readOnly, err := strconv.ParseBool(envDefault("MCP_READ_ONLY", "false"))
 	if err != nil {
 		return errors.New("invalid MCP_READ_ONLY")

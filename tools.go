@@ -32,7 +32,7 @@ func newServer(api *client, readOnly bool) *mcp.Server {
 	if readOnly {
 		instructions += "This connection is read-only."
 	} else {
-		instructions += "Only post or change data on an explicit user request. Verify the destination and avoid duplicate sends."
+		instructions += "Only post or change data on an explicit user request. Preview the destination, avoid duplicate sends, and never delete a post as automatic cleanup. Only delete when explicitly requested."
 	}
 	s := mcp.NewServer(&mcp.Implementation{Name: "traq-mcp", Title: "traQ Bot", Version: version}, &mcp.ServerOptions{Instructions: instructions})
 	t := tools{api, s, readOnly}

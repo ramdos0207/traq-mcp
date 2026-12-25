@@ -19,6 +19,29 @@ import (
 
 const fileMax = 3 << 20
 
+// traQ may issue a short-lived, signed object URL for an authorized file.
+// Construct a fresh unauthenticated request, permit only this exact host,
+// and never put the URL in a client error, server log, or tool result.
+func (c *client) downloadRedirect(ctx context.Context, redirect *http.Response, byteRange string) (*http.Response, error) {
+	target, err := redirect.Location()
+	if err != nil || target.User != nil || target.Scheme != "https" || target.Host == "" || target.Host != c.fileHost {
+		return nil, errors.New("unexpected traQ storage redirect; check TRAQ_FILE_HOST")
+	}
+	req, err := http.NewRequestWithContext(ctx, "GET", target.String(), nil)
+	if err != nil {
+		return nil, errors.New("invalid traQ storage redirect")
+	}
+	req.Header.Set("Accept-Encoding", "identity")
+	if byteRange != "" {
+		req.Header.Set("Range", byteRange)
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return nil, errors.New("traQ file storage unreachable")
+	}
+	return resp, nil
+}
+
 type fileRef struct {
 	File string `json:"file" jsonschema:"traQ file UUID or URL"`
 }

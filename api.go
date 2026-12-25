@@ -17,6 +17,7 @@ import (
 type object = map[string]any
 
 type client struct {
+	fileHost                 string
 	events                   *inbox
 	origin, token, botID, me string
 	http                     *http.Client
@@ -78,6 +79,13 @@ func (c *client) requestRange(ctx context.Context, method, path string, q url.Va
 			return nil, ctx.Err()
 		}
 		return nil, errors.New("traQ unavailable or timed out; check whether writes succeeded before retrying")
+	}
+	if resp.StatusCode == http.StatusFound && method == "GET" && uuid.MatchString(strings.TrimPrefix(path, "/files/")) {
+		resp.Body.Close()
+		resp, err = c.downloadRedirect(ctx, resp, byteRange)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		resp.Body.Close()
