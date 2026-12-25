@@ -128,7 +128,7 @@ func (c *client) reacted(ctx context.Context, in reactedInput) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	path, err := c.messagePath(ctx, in.destination)
+	id, err := c.existingChannel(ctx, in.destination)
 	if err != nil {
 		return nil, err
 	}
@@ -146,7 +146,7 @@ func (c *client) reacted(ctx context.Context, in reactedInput) (any, error) {
 		}
 	}
 	var rows []message
-	more, err := c.list(ctx, path, q, &rows)
+	more, err := c.list(ctx, "/channels/"+id+"/messages", q, &rows)
 	if err != nil {
 		return nil, err
 	}

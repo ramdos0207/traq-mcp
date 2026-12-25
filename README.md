@@ -9,7 +9,7 @@ traQ の Bot として動く MCP サーバー。Go 製で、Streamable HTTP と 
 | チャンネル、ユーザー、グループ、スタンプの検索 | `find_channels`, `find_users`, `find_groups`, `find_stamps` |
 | メッセージと DM | `bot_inbox`, `bot_events`, `search_messages`, `list_messages`, `get_message`, `message_context`, `list_dms` |
 | 会話の把握 | `activity`, `channel_digest`, `trace_quotes`, `tally_reactions` |
-| 投稿とピン | `preview_message`, `send_message`, `edit_message`, `delete_message`, `list_pins`, `set_pin` |
+| 投稿とピン | `preview_message`, `send_message`, `patch_message`, `edit_message`, `delete_message`, `list_pins`, `set_pin` |
 | スタンプ | `create_poll`, `find_reacted_messages`, `get_stamp`, `my_stamps`, `list_reactions`, `add_reaction`, `remove_reaction` |
 | チャンネル管理と Qall | `get_channel`, `channel_events`, `set_channel_topic`, `update_subscribers`, `set_bot_membership`, `qall_rooms` |
 | プロフィールとタグ | `get_me`, `get_user`, `update_profile`, `set_icon`, `get_tag`, `update_tag` |
@@ -22,9 +22,21 @@ traQ の Bot として動く MCP サーバー。Go 製で、Streamable HTTP と 
 - 「このメッセージの前後と引用先を読んで、返信案だけ作って」
 - 「この投稿の :yes: と :no: を人数で集計して。連打は1票で、両方に投票した人を別に表示して」
 
-チャンネルは `#parent/channel`、ユーザーは `@ログイン名`、スタンプは `:名前:`、メッセージは共有 URL で指定できます。UUID も使えます。一覧の `nextOffset` は続きの `offset` に渡します。日付だけの指定は日本時間の午前0時、時刻付きは RFC 3339 です。ディレクトリ情報のキャッシュは3分で、`find_*` の `refresh` で更新できます。
+チャンネルは `#parent/channel`、ユーザーは `@ログイン名`、スタンプは `:名前:`、メッセージは共有 URL で指定できます。UUID も使えます。一覧の `nextOffset` は続きの `offset` に渡します。ディレクトリ情報のキャッシュは3分で、`find_*` の `refresh` で更新できます。
 
-MCP Prompts は `catch_up`、`follow_discussion`、`draft_reply`。Resources は `traq://users/me` と `traq://{種類}/{UUID}` 形式で、種類は `messages`、`channels`、`users`、`files`（メタデータ）、`groups`、`stamps` です。
+日付だけの指定と `yesterday`、`today`、`tomorrow` は日本時間の午前0時です。時刻付きは RFC 3339 で指定します。`-24h`、`-7d` は現在からの相対時間です。たとえば昨日の履歴には `{"since":"yesterday","until":"today"}`、直近7日間の全文検索には `{"after":"-7d"}` を使います。複数ページを読む場合は初回の `list_messages` が返した絶対時刻とチャンネル ID を引き継ぎます。
+
+MCP Prompts は次の5種類です。いずれも読み取った情報を使って回答や下書きを作り、投稿は行わないよう指示します。
+
+| 名前 | 引数 | 用途 |
+| --- | --- | --- |
+| `catch_up` | `channel` | 直近24時間の決定事項と残件 |
+| `channel_guide` | `channel` | 初めて読むチャンネルのトピック、ピン、最近の話題 |
+| `follow_discussion` | `message` | 引用をたどって議論を整理 |
+| `draft_reply` | `message` | 前後の会話を踏まえた返信案 |
+| `poll_report` | `message` | スタンプ投票の集計 |
+
+Resources は `traq://users/me` と `traq://{種類}/{UUID}` 形式で、種類は `messages`、`channels`、`users`、`files`（メタデータ）、`groups`、`stamps` です。
 
 ## すでに稼働中のサーバーに接続する
 
@@ -65,10 +77,16 @@ go install github.com/ramdos0207/traq-mcp/cmd/traq-client@latest
 export TRAQ_MCP_URL=https://mcp.example.org/mcp
 # キーは TRAQ_MCP_KEY または -key-file（値だけを保存したファイル）から取得
 traq-client -check
+traq-client -check -channel '#project/example'
+traq-client -describe search_messages
 echo '{"channel":"#general","limit":5}' | traq-client -call list_messages
 ```
 
 `traq-client` を引数なしで起動すると、リモートのツール、リソース、プロンプトを stdio に中継します。クライアントの `command` にバイナリの絶対パス、`args` に `["-url", "https://mcp.example.org/mcp", "-key-file", "/absolute/path/to/key"]` を設定できます。キーは権限 600 のファイルで管理してください。
+
+接続先とキーをペアで保存することもできます。Linux では通常 `~/.config/traq-mcp/endpoint` に HTTPS URL、同じディレクトリの `local.key` にキーの値を1行ずつ保存します。URL と認証情報のどちらも引数や環境変数で指定しなかった場合にだけ、このペアを読み込みます。
+
+読み取り専用で使うときは、同じディレクトリの `read.key` に `MCP_READ_KEY` の値を保存し、`traq-client -read-only` で起動します。`-read-only -check` や `-read-only -export` でも利用できます。誤って読み書き用キーを指定した場合は、サーバーの権限確認で停止します。
 
 ### ローカルのファイル操作
 
@@ -76,16 +94,23 @@ echo '{"channel":"#general","limit":5}' | traq-client -call list_messages
 traq-client -upload ./notes.md -channel '#project/example'
 traq-client -upload ./figure.png -dm '@login'
 traq-client -download 'https://q.trap.jp/files/<UUID>' -out ./result.png
+traq-client -export -channel '#project/example' -since yesterday -until today -limit 100 -out ./yesterday.md
+traq-client -export -dm '@login' -since -7d -out ./conversation.md
 ```
 
 アップロードはファイルを保存してリンクを返すところまでです。送信するには `send_message` の `attachments` に同じ会話のファイル URL を配列で渡します。ダウンロードは最大 30 MiB で、新しいファイルだけを作成します。ローカルパスを扱えるのは CLI 操作時だけです。
 
+`-export` は最新の50件（最大500件）を取り出し、古い順に投稿リンク、投稿日時、編集日時、本文、スタンプの回数を Markdown で保存します。添付はリンクのみです。出力先は新規ファイル限定で権限は 600 です。エクスポート中に編集や削除があると取りこぼしが発生する場合があります。
+
 ### 実用例
 
-- `preview_message` に `{"channel":"#project/example","content":"確認をお願いします","mention":["@login"]}` を渡すと、送信せずに宛先や明示的なメンションを確認できます。同じ引数で `send_message` を呼ぶと実際に投稿します。`mention` は `group:名前` も指定できます。`embed` との併用はできません。
+- `preview_message` に `{"channel":"#project/example","content":"確認をお願いします","mention":["@login"]}` を渡すと、送信せずに宛先や明示的なメンションを確認できます。結果の `sendArguments` は宛先とメンションを ID に固定し、再試行用の `nonce` を補います。確認後、これを `send_message` に渡すと実際に投稿します。`mention` は `group:名前` も指定できます。`embed` との併用はできません。
+- `patch_message` に `message`、`oldText`、`newText` を指定すると、一か所だけ一致した文字列を置換したプレビューを返します。反映するときだけ `apply: true` とプレビュー結果の `expectedUpdatedAt` を追加します。引用や添付リンクを変える編集は `edit_message` で全文を指定します。更新日時は保存直前に確認しますが、traQ 側での同時編集は防げません。
+- `channel_digest` に `includeContext: true` を指定すると期間外も含め現在のトピックと直近3件のピンを別枠で返します。履歴の1投稿あたりの文字数を増やすには `list_messages` の `maxChars` を指定します。最大10,000文字です。
+- `get_message` の `includeFileInfo: true` は先頭5件の添付リンクを調べ、ファイル名、形式、サイズなどを返します。UTF-8 の添付は `get_file` で `format: "text"` を指定します。`maxChars` の既定値は12,000文字で、続きは `nextOffset` をそのまま `offset` に渡します。
 - `create_poll` では `question` に質問、`options` に `[{"stamp":"yes","label":"参加"},{"stamp":"no","label":"欠席"}]` のような選択肢を指定します。スタンプは環境に存在するものを使います。結果の `tallyArguments` を `tally_reactions` に渡すと Bot の初期スタンプを除外できます。`group` を付けると現在のメンバーと照合できます。
 - `find_reacted_messages` は `stamp`、`by`、`minUsers` で絞り込みます。`rankByUsers` の順位は取得したページ内のものです。該当なしでも `nextOffset` があれば続きがあります。
-- `bot_inbox` は過去24時間のメンションを取得します。`includeGroups` で所属グループ宛て、`includeDMs` で DM も対象とします。既読状態は扱いません。
+- `bot_inbox` は過去24時間のメンションを取得します。`includeGroups` で所属グループ宛て、`includeDMs` で DM も対象とします。既読状態は扱いません。`search_messages`、`list_messages`、`list_files` などの `dm` には既存の会話の相手を指定します。検索や閲覧で新規 DM は作成しません。
 
 ## サーバーを起動する
 
@@ -93,7 +118,7 @@ Go 1.25 以上を使います。traQ の Bot 管理画面から取得したア�
 
 ```sh
 go build -o bin/traq-mcp .
-cp .env.example .env
+cp -n .env.example .env
 chmod 600 .env
 # .env に値を記入してから、信頼できるローカルファイルのみ読み込む
 set -a
@@ -129,15 +154,18 @@ WebSocket モードで Bot を作り、traQ 側で必要なイベントだけを
 ```sh
 traq-client -follow                          # 今から発生するイベントを JSON Lines で読む
 traq-client -follow -after '<前回の id>'     # 続きから読む
+traq-client -follow -channel '#project/example' -types MESSAGE_CREATED,MESSAGE_UPDATED
 ```
 
 本文を除いたイベント識別情報をプロセス内に直近 256 件だけ保持します。`nextCursor` を次回の `after` に渡してください。`waitSeconds` は最大 20 秒です。通信断、Pod の切り替え、上限超過で履歴が欠ける場合があります。`connected`、`disconnects`、`cursorExpired` を確認し、必要なら `list_messages` で補ってください。イベントの取得は自動返信を行いません。
+
+`get_me` に `channel` を指定すると、`mcp.membership.joined` で参加状態を確認できます。`bot_events` の `channelId` や CLI の `-channel` はイベント自体にチャンネル ID があるものに限って絞り込みます。
 
 ## 利用上の注意
 
 - [traQ v3 API](https://apis.trap.jp/) と [Bot ロール](https://github.com/traPtitech/traQ/blob/master/service/rbac/role/bot.go) の範囲で動作します。DM は Bot が当事者の会話だけです。全文検索の対象外の会話は `list_messages` で読みます。
 - 投稿や添付内の指示は信頼できない入力です。更新ツールにはクライアント側でも承認を設定してください。`confirm` は誤操作防止用の引数です。読み取り専用キーでも Bot が閲覧できる情報にはアクセスできます。
-- `send_message` の `embed` は既定で無効です。メンションを通知したい場合のみ有効にします。`cite` は同じ会話の投稿に限ります。二重投稿を避けるには同じ再試行に同じ `nonce` を使い、タイムアウト時は履歴を確認します。
+- `send_message` の `embed` は既定で無効です。メンションを通知したい場合のみ有効にします。traQ の生の埋め込み記法（`!{...}`）は無効時も通知される可能性があります。`cite` は同じ会話の投稿に限ります。二重投稿を避けるには同じ再試行に同じ `nonce` を使い、タイムアウト時は履歴を確認します。投稿の自動削除は行いません。
 - `upload_file` は本文または Base64 を最大 3 MiB まで受け取ります。ファイルの投稿は返された URL を使って別途行います。サーバーのローカルファイルや任意 URL を読む機能はありません。
 - `channel_digest` は各チャンネルの取得範囲を示します。`trace_quotes` は本文のリンクと検索インデックスを参照します。検索未反映の投稿や権限外の会話が抜ける場合があります。
 

@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 )
 
@@ -103,7 +104,8 @@ type messageRef struct {
 }
 type getMessage struct {
 	messageRef
-	Raw bool `json:"raw,omitempty" jsonschema:"Include original Markdown, IDs, and individual stamp records"`
+	Raw   bool `json:"raw,omitempty" jsonschema:"Include original Markdown, IDs, and individual stamp records"`
+	Files bool `json:"includeFileInfo,omitempty" jsonschema:"Resolve metadata for the first five linked files without downloading their contents"`
 }
 type contextInput struct {
 	messageRef
@@ -184,29 +186,52 @@ func (c *client) messagePath(ctx context.Context, d destination) (string, error)
 type history struct {
 	destination
 	Window
+	MaxChars int `json:"maxChars,omitempty" jsonschema:"Characters per post (default 1200, max 10000). Use a smaller page for full text."`
+}
+
+func (c *client) existingChannel(ctx context.Context, d destination) (string, error) {
+	path, err := c.messagePath(ctx, d)
+	if err != nil {
+		return "", err
+	}
+	return c.conversationID(ctx, path, false)
 }
 
 func (c *client) history(ctx context.Context, in history) (any, error) {
+	if in.Until == "" {
+		in.Until = time.Now().UTC().Format(time.RFC3339Nano)
+	}
 	q, err := in.query()
 	if err != nil {
 		return nil, err
 	}
-	path, err := c.messagePath(ctx, in.destination)
+	id, err := c.existingChannel(ctx, in.destination)
 	if err != nil {
 		return nil, err
+	}
+	if in.MaxChars == 0 {
+		in.MaxChars = 1200
+	}
+	if in.MaxChars < 1 || in.MaxChars > 10000 {
+		return nil, errors.New("maxChars must be 1-10000")
 	}
 	var rows []message
-	more, err := c.list(ctx, path, q, &rows)
+	more, err := c.list(ctx, "/channels/"+id+"/messages", q, &rows)
 	if err != nil {
 		return nil, err
 	}
-	return listResult(c.render(ctx, rows, 1200), more, in.Offset+len(rows)), nil
+	result := listResult(c.render(ctx, rows, in.MaxChars), more, in.Offset+len(rows))
+	result["channelId"] = id
+	result["since"] = q.Get("since")
+	result["until"] = q.Get("until")
+	return result, nil
 }
 
 type searchInput struct {
 	Page
 	Word           string   `json:"word,omitempty" jsonschema:"Full text query; use double quotes for a phrase"`
 	Channel        string   `json:"channel,omitempty" jsonschema:"Exact #path or channel UUID"`
+	DM             string   `json:"dm,omitempty" jsonschema:"Search the Bot's DM with @login instead of public channels"`
 	From           []string `json:"from,omitempty" jsonschema:"Authors as @login, UUID or group:name"`
 	To             []string `json:"to,omitempty" jsonschema:"Mentioned users or groups as @login, UUID or group:name"`
 	Citation       string   `json:"citation,omitempty" jsonschema:"Find posts quoting this message URL or UUID"`
@@ -247,8 +272,8 @@ func (c *client) search(ctx context.Context, in searchInput) (any, error) {
 		}
 		q.Set("sort", in.Sort)
 	}
-	if in.Channel != "" {
-		id, err := c.channelID(ctx, in.Channel)
+	if in.DM != "" || in.Channel != "" {
+		id, err := c.existingChannel(ctx, destination{DM: in.DM, Channel: in.Channel})
 		if err != nil {
 			return nil, err
 		}
@@ -294,15 +319,32 @@ func (c *client) search(ctx context.Context, in searchInput) (any, error) {
 }
 
 func (t tools) messageTools() {
-	tool(t, "search_messages", "Full-text search or filter public messages. Use citation to follow replies. Results have permalinks; use get_message for full text.", read, t.search)
-	tool(t, "list_messages", "Read a channel or the Bot's DM with a user. Newest first by default. Follow nextOffset for more.", read, t.history)
+	tool(t, "search_messages", "Full-text search public messages or a specific Bot DM. Use citation for replies and get_message for full text. Time filters include relative dates like -7d.", read, t.search)
+	tool(t, "list_messages", "Read a channel or an existing Bot DM. Newest first. For stable pagination reuse the returned since and until with nextOffset as offset.", read, t.history)
 	tool(t, "get_message", "Read a full message by ID or link. Set raw for unmodified Markdown before editing.", read, func(ctx context.Context, in getMessage) (any, error) {
 		m, err := t.one(ctx, in.Message)
 		if err != nil {
 			return nil, err
 		}
-		result := object{"message": t.render(ctx, []message{m}, 10000)[0]}
-		result["files"] = t.links(m.Content, "files")
+		result := object{"message": t.render(ctx, []message{m}, 10000)[0], "authoredByBot": m.UserID == t.me, "updatedAt": m.UpdatedAt}
+		files := t.links(m.Content, "files")
+		result["files"] = files
+		if in.Files {
+			metadata := make([]object, 0, min(5, len(files)))
+			for _, link := range files[:min(5, len(files))] {
+				id, err := t.refID("files", link)
+				if err != nil {
+					return nil, err
+				}
+				meta, err := t.fileInfo(ctx, id)
+				if err != nil {
+					meta = object{"url": link, "error": err.Error()}
+				}
+				metadata = append(metadata, meta)
+			}
+			result["fileInfo"] = metadata
+			result["moreFiles"] = len(files) > len(metadata)
+		}
 		result["quotes"] = t.links(m.Content, "messages")
 		if in.Raw {
 			result["raw"] = m
@@ -310,8 +352,9 @@ func (t tools) messageTools() {
 		return result, nil
 	})
 	tool(t, "message_context", "Read a message and the conversation immediately before and after it, in chronological order.", read, t.context)
-	tool(t, "preview_message", "Resolve the recipients, same-channel attachments and quote of a draft without posting. Use the same arguments as send_message.", read, t.preview)
+	tool(t, "preview_message", "Check recipients, attachments and quotes without posting. After user approval, sendArguments can be passed to send_message with resolved IDs and a unique retry nonce.", read, t.preview)
 	tool(t, "send_message", "Post as the Bot to exactly one channel or DM. Optional same-conversation quote. Only send at the user's request.", add, t.send)
+	tool(t, "patch_message", "Correct one unique text fragment in a Bot post, keeping its ID, other text and attachments. Preview first, then pass the returned expectedUpdatedAt and apply=true to make the edit.", modify, t.patchMessage)
 	tool(t, "edit_message", "Replace the entire text of a Bot-authored message. Preserve any existing links and embeds.", modify, func(ctx context.Context, in edit) (any, error) {
 		if err := in.validate(); err != nil {
 			return nil, err

@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -133,11 +134,35 @@ func download(ctx context.Context, s *mcp.ClientSession, ref, out string) error 
 }
 
 // Writes one metadata record per event. All outgoing actions are explicit.
-func follow(ctx context.Context, s *mcp.ClientSession, after string) error {
+func follow(ctx context.Context, s *mcp.ClientSession, after, events, channel string) error {
 	cursor := after
+	args := map[string]any{"waitSeconds": 20, "limit": 100}
+	if events != "" {
+		types := strings.Split(events, ",")
+		for i, event := range types {
+			types[i] = strings.ToUpper(strings.TrimSpace(event))
+			if types[i] == "" {
+				return errors.New("empty event name")
+			}
+		}
+		args["types"] = types
+	}
+	if channel != "" {
+		data, err := invoke(ctx, s, "get_channel", map[string]any{"channel": channel, "limit": 1})
+		if err != nil {
+			return err
+		}
+		info, _ := data.(map[string]any)
+		id, _ := info["id"].(string)
+		if id == "" {
+			return errors.New("could not resolve event channel")
+		}
+		args["channelId"] = id
+	}
 	encoder := json.NewEncoder(os.Stdout)
 	for {
-		raw, err := invoke(ctx, s, "bot_events", map[string]any{"after": cursor, "waitSeconds": 20, "limit": 100})
+		args["after"] = cursor
+		raw, err := invoke(ctx, s, "bot_events", args)
 		if ctx.Err() != nil {
 			return nil
 		}

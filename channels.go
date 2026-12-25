@@ -6,6 +6,7 @@ import (
 	"net/url"
 	"slices"
 	"strconv"
+	"time"
 	"unicode/utf8"
 )
 
@@ -38,29 +39,15 @@ func (t tools) channelTools() {
 			return nil, errors.New("invalid channel section")
 		}
 	})
-	tool(t, "list_pins", "Read pinned messages with author, text, permalink, and who pinned them.", read, func(ctx context.Context, in channelRef) (any, error) {
+	tool(t, "list_pins", "Read pinned messages newest pin first with author, text, permalink, and who pinned them.", read, func(ctx context.Context, in struct {
+		channelRef
+		Page
+	}) (any, error) {
 		id, err := t.channelID(ctx, in.Channel)
 		if err != nil {
 			return nil, err
 		}
-		var pins []struct {
-			UserID, PinnedAt string
-			Message          message
-		}
-		if err := t.get(ctx, "/channels/"+id+"/pins", nil, &pins); err != nil {
-			return nil, err
-		}
-		msgs := make([]message, len(pins))
-		for i, pin := range pins {
-			msgs[i] = pin.Message
-		}
-		items := t.render(ctx, msgs, 1800)
-		rows := make([]object, len(items))
-		names := t.names(ctx)
-		for i, m := range items {
-			rows[i] = object{"message": m, "pinnedBy": names[pins[i].UserID], "pinnedAt": pins[i].PinnedAt}
-		}
-		return rows, nil
+		return t.pins(ctx, id, in.Page, 1800)
 	})
 	tool(t, "channel_events", "Channel history such as topic edits and membership events.", read, func(ctx context.Context, in struct {
 		channelRef
@@ -201,4 +188,43 @@ func (c *client) names(ctx context.Context) map[string]string {
 		names[u.ID] = "@" + u.Name
 	}
 	return names
+}
+
+func (c *client) pins(ctx context.Context, id string, p Page, chars int) (object, error) {
+	n, err := p.size()
+	if err != nil {
+		return nil, err
+	}
+	type pin struct {
+		UserID   string
+		PinnedAt time.Time
+		Message  message
+	}
+	var pins []pin
+	if err := c.get(ctx, "/channels/"+id+"/pins", nil, &pins); err != nil {
+		return nil, err
+	}
+	slices.SortStableFunc(pins, func(a, b pin) int { return b.PinnedAt.Compare(a.PinnedAt) })
+	start := min(len(pins), p.Offset)
+	end := min(len(pins), start+n)
+	selected := pins[start:end]
+	msgs := make([]message, len(selected))
+	for i, pin := range selected {
+		msgs[i] = pin.Message
+	}
+	items := c.render(ctx, msgs, chars)
+	rows := make([]object, len(items))
+	if len(items) > 0 {
+		names := c.names(ctx)
+		for i, m := range items {
+			by := names[selected[i].UserID]
+			if by == "" {
+				by = selected[i].UserID
+			}
+			rows[i] = object{"message": m, "pinnedBy": by, "pinnedAt": selected[i].PinnedAt}
+		}
+	}
+	out := listResult(rows, end < len(pins), end)
+	out["total"] = len(pins)
+	return out, nil
 }

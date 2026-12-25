@@ -63,13 +63,17 @@ func (b *inbox) push(item botEvent) {
 }
 
 type eventInput struct {
-	After string   `json:"after,omitempty" jsonschema:"Previous nextCursor to resume, or now to only wait for new events"`
-	Types []string `json:"types,omitempty" jsonschema:"Optional traQ event names, e.g. MESSAGE_CREATED, DIRECT_MESSAGE_CREATED"`
-	Limit int      `json:"limit,omitempty" jsonschema:"1-100, default 20"`
-	Wait  int      `json:"waitSeconds,omitempty" jsonschema:"Wait up to 20 seconds if no items available"`
+	ChannelID string   `json:"channelId,omitempty" jsonschema:"Only events carrying this channel UUID; resolve a path with get_channel"`
+	After     string   `json:"after,omitempty" jsonschema:"Previous nextCursor to resume, or now to only wait for new events"`
+	Types     []string `json:"types,omitempty" jsonschema:"Optional traQ event names, e.g. MESSAGE_CREATED, DIRECT_MESSAGE_CREATED"`
+	Limit     int      `json:"limit,omitempty" jsonschema:"1-100, default 20"`
+	Wait      int      `json:"waitSeconds,omitempty" jsonschema:"Wait up to 20 seconds if no items available"`
 }
 
 func (b *inbox) read(ctx context.Context, in eventInput) (any, error) {
+	if in.ChannelID != "" && !uuid.MatchString(in.ChannelID) {
+		return nil, errors.New("use a channel UUID from get_channel")
+	}
 	size, err := (Page{Limit: in.Limit}).size()
 	if err != nil {
 		return nil, err
@@ -100,7 +104,7 @@ func (b *inbox) read(ctx context.Context, in eventInput) (any, error) {
 		cursor := in.After
 		more := false
 		for _, item := range rows[start:] {
-			if len(in.Types) == 0 || slices.Contains(in.Types, item.Type) {
+			if (in.ChannelID == "" || strings.EqualFold(in.ChannelID, item.ChannelID)) && (len(in.Types) == 0 || slices.Contains(in.Types, item.Type)) {
 				if len(out) == size {
 					more = true
 					break

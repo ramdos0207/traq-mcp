@@ -46,6 +46,19 @@ type fileRef struct {
 	File string `json:"file" jsonschema:"traQ file UUID or URL"`
 }
 
+func (c *client) fileInfo(ctx context.Context, id string) (object, error) {
+	var meta object
+	path := "/files/" + id
+	if err := c.get(ctx, path+"/meta", nil, &meta); err != nil {
+		return nil, err
+	}
+	if meta == nil {
+		return nil, errors.New("missing file metadata")
+	}
+	meta["url"] = c.origin + path
+	return meta, nil
+}
+
 func (c *client) media(ctx context.Context, path, format string) (any, error) {
 	resp, err := c.request(ctx, "GET", path, nil, nil, "")
 	if err != nil {
@@ -70,14 +83,48 @@ func (c *client) media(ctx context.Context, path, format string) (any, error) {
 			return nil, errors.New("not a recognized audio file")
 		}
 		return &mcp.AudioContent{MIMEType: kind, Data: data}, nil
-	case "text":
-		if !utf8.Valid(data) || bytes.IndexByte(data, 0) != -1 {
-			return nil, errors.New("not UTF-8 text")
-		}
-		s := string(data)
-		return object{"text": crop(s, 60000), "truncated": utf8.RuneCountInString(s) > 60000}, nil
 	}
 	return nil, errors.New("invalid format")
+}
+
+// Use a byte cursor that always lands at a UTF-8 boundary, even on a long
+// single line. This also keeps excerpts small enough for agent contexts.
+func (c *client) textFile(ctx context.Context, path string, offset int64, chars int) (any, error) {
+	if chars == 0 {
+		chars = 12000
+	}
+	if chars < 1 || chars > 60000 || offset < 0 {
+		return nil, errors.New("expected 1-60000 characters and a nonnegative byte offset")
+	}
+	resp, err := c.request(ctx, "GET", path, nil, nil, "")
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	data, err := bounded(resp.Body, fileMax)
+	if err != nil {
+		return nil, err
+	}
+	if !utf8.Valid(data) || bytes.IndexByte(data, 0) != -1 {
+		return nil, errors.New("not UTF-8 text")
+	}
+	if offset > int64(len(data)) || offset < int64(len(data)) && !utf8.RuneStart(data[offset]) {
+		return nil, errors.New("use nextOffset for a valid UTF-8 boundary")
+	}
+	rest := data[offset:]
+	end := len(rest)
+	for i := range string(rest) {
+		if chars == 0 {
+			end = i
+			break
+		}
+		chars--
+	}
+	out := object{"text": string(rest[:end]), "offset": offset, "size": len(data), "truncated": end < len(rest)}
+	if end < len(rest) {
+		out["nextOffset"] = offset + int64(end)
+	}
+	return out, nil
 }
 
 func (c *client) fileChunk(ctx context.Context, path string, offset int64) (any, error) {
@@ -160,10 +207,10 @@ func (c *client) upload(ctx context.Context, method, path, filename, kind string
 }
 
 func (t tools) fileTools() {
-	tool(t, "list_files", "List files by channel, or across the Bot's own uploads with mine=true.", read, func(ctx context.Context, in struct {
+	tool(t, "list_files", "List files in a channel, in an existing Bot DM, or across the Bot's own uploads with mine=true.", read, func(ctx context.Context, in struct {
 		Window
-		Channel string `json:"channel,omitempty"`
-		Mine    bool   `json:"mine,omitempty"`
+		destination
+		Mine bool `json:"mine,omitempty"`
 	}) (any, error) {
 		q, err := in.query()
 		if err != nil {
@@ -172,14 +219,14 @@ func (t tools) fileTools() {
 		if in.Mine {
 			q.Set("mine", "true")
 		}
-		if in.Channel != "" {
-			id, err := t.channelID(ctx, in.Channel)
+		if in.Channel != "" || in.DM != "" {
+			id, err := t.existingChannel(ctx, in.destination)
 			if err != nil {
 				return nil, err
 			}
 			q.Set("channelId", id)
 		} else if !in.Mine {
-			return nil, errors.New("specify channel or mine=true")
+			return nil, errors.New("specify channel, dm or mine=true")
 		}
 		var rows []object
 		more, err := t.list(ctx, "/files", q, &rows)
@@ -196,24 +243,28 @@ func (t tools) fileTools() {
 	tool(t, "get_file", "Read file metadata or preview a thumbnail, image, audio or UTF-8 text. Use metadata first for large files.", read, func(ctx context.Context, in struct {
 		fileRef
 		Format string `json:"format,omitempty" jsonschema:"meta (default), thumbnail, image, audio, text (3 MiB max) or base64 (256 KiB pages)"`
-		Offset int64  `json:"offset,omitempty" jsonschema:"Byte offset for base64, from nextOffset"`
+		Offset int64  `json:"offset,omitempty" jsonschema:"Byte offset for text or base64, from nextOffset"`
+		Chars  int    `json:"maxChars,omitempty" jsonschema:"Text characters per page, default 12000, max 60000"`
 	}) (any, error) {
 		id, err := t.refID("files", in.File)
 		if err != nil {
 			return nil, err
 		}
 		path := "/files/" + id
+		if in.Format == "text" {
+			return t.textFile(ctx, path, in.Offset, in.Chars)
+		}
 		if in.Offset != 0 && in.Format != "base64" {
-			return nil, errors.New("offset requires base64")
+			return nil, errors.New("offset requires text or base64")
 		}
 		switch in.Format {
 		case "", "meta":
-			return t.fetch(ctx, path+"/meta", nil)
+			return t.fileInfo(ctx, id)
 		case "thumbnail":
 			return t.media(ctx, path+"/thumbnail", "image")
 		case "base64":
 			return t.fileChunk(ctx, path, in.Offset)
-		case "image", "audio", "text":
+		case "image", "audio":
 			return t.media(ctx, path, in.Format)
 		default:
 			return nil, errors.New("unknown file format")
@@ -241,7 +292,7 @@ func (t tools) fileTools() {
 		if err != nil {
 			return nil, err
 		}
-		id, err := t.conversationID(ctx, path)
+		id, err := t.conversationID(ctx, path, true)
 		if err != nil {
 			return nil, err
 		}

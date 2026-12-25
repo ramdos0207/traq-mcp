@@ -21,6 +21,7 @@ type digestInput struct {
 	Until      string   `json:"until,omitempty" jsonschema:"RFC3339 or YYYY-MM-DD JST; defaults to now"`
 	Limit      int      `json:"limit,omitempty" jsonschema:"Newest messages per channel, 1-50, default 20"`
 	Highlights bool     `json:"highlightsOnly,omitempty" jsonschema:"Keep pins, posts with reactions or links, and the most recent post"`
+	Context    bool     `json:"includeContext,omitempty" jsonschema:"Also show current topic and three most recent pins, independent of the time range"`
 }
 
 func (c *client) digest(ctx context.Context, in digestInput) (any, error) {
@@ -58,6 +59,7 @@ func (c *client) digest(ctx context.Context, in digestInput) (any, error) {
 			continue
 		}
 		item["scanned"] = len(rows)
+		item["channelId"] = id
 		item["hasOlderMessages"] = more
 		if more && len(rows) > 0 {
 			item["nextUntil"] = rows[len(rows)-1].CreatedAt
@@ -66,13 +68,27 @@ func (c *client) digest(ctx context.Context, in digestInput) (any, error) {
 		keep := make([]message, 0, len(rows))
 		for i, m := range rows {
 			authors[m.UserID] = true
-			if !in.Highlights || i == 0 || m.Pinned || len(m.Stamps) > 0 || strings.Contains(m.Content, "://") {
+			if !in.Highlights || i == 0 || m.Pinned || len(m.Stamps) > 0 || strings.Contains(c.readable(m.Content), "://") {
 				keep = append(keep, m)
 			}
 		}
 		slices.Reverse(keep)
 		item["authorCount"] = len(authors)
 		item["items"] = c.render(ctx, keep, 350)
+		if in.Context {
+			var ch channel
+			if err := c.get(ctx, "/channels/"+id, nil, &ch); err != nil {
+				item["topicError"] = err.Error()
+			} else {
+				item["currentTopic"] = c.readable(ch.Topic)
+				item["archived"] = ch.Archived
+			}
+			if pins, err := c.pins(ctx, id, Page{Limit: 3}, 350); err != nil {
+				item["pinsError"] = err.Error()
+			} else {
+				item["currentPins"] = pins
+			}
+		}
 	}
 	return object{"since": q.Get("since"), "until": q.Get("until"), "channels": results}, nil
 }
@@ -285,7 +301,9 @@ func (t tools) workflows() {
 
 func (t tools) prompts() {
 	for _, p := range []struct{ name, arg, desc, task string }{
-		{"catch_up", "channel", "チャンネルの直近24時間をまとめる", "channel_digest で指定チャンネルの直近24時間を読み、決定事項、未解決の論点、担当者と期限を日本語で整理してください。各項目には根拠となる投稿のリンクを付けてください。取得範囲が部分的なら明記してください。"},
+		{"catch_up", "channel", "チャンネルの直近24時間をまとめる", "channel_digest の includeContext を有効にして直近24時間を読み、決定事項、未解決の論点、担当者と期限を日本語で整理してください。現在のピンとトピックは背景情報です。各項目には根拠となる投稿のリンクを付けてください。取得範囲が部分的なら明記してください。"},
+		{"channel_guide", "channel", "初めて読むチャンネルの案内を作る", "get_channel と channel_digest（includeContext=true、since=-7d）から、チャンネルの用途、最初に読むとよい投稿、よく話題になる用語、進行中の話題、関連する子チャンネルを紹介してください。トピックやピンで明示されたルールと、会話からの推測を区別し、根拠のリンクを付けてください。"},
+		{"poll_report", "message", "スタンプ投票の結果を整理する", "get_message で設問と選択肢を読み、選択肢のスタンプだけを tally_reactions で集計してください。この Bot が投票を作った場合は初期スタンプを除きます。選択肢ごとの実人数、全体の投票者数、複数選択の人数を示し、連打を重複計上しないでください。選択肢が不明な場合は確認してください。"},
 		{"follow_discussion", "message", "引用や前後の会話をたどって論点を整理する", "trace_quotes と message_context で指定投稿に関係する議論をたどり、時系列と意見の相違、結論、未決事項を日本語で整理してください。根拠となる投稿のリンクを付けてください。"},
 		{"draft_reply", "message", "前後の流れを踏まえた返信案を作る", "指定投稿と前後の会話を読み、相手の質問や依頼を特定してから、同じ言語と温度感で短い返信案を作成してください。不明な事実や予定を補わず、確認すべき点は別に挙げてください。"},
 	} {

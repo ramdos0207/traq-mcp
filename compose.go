@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"net/url"
@@ -40,11 +41,29 @@ type edit struct {
 	ExpectedUpdatedAt string `json:"expectedUpdatedAt,omitempty" jsonschema:"Abort if the last update no longer matches this timestamp"`
 }
 
-// Resolve the user's DM to the actual channel only for operations requiring it.
-func (c *client) conversationID(ctx context.Context, path string) (string, error) {
+// traQ's GET /users/{id}/dm-channel and GET /users/{id}/messages both
+// create a channel on first access. Only an explicit upload can need this
+// side effect. Reads, quote checks and previews use the existing DM index.
+func (c *client) conversationID(ctx context.Context, path string, create bool) (string, error) {
 	base := strings.TrimSuffix(path, "/messages")
 	if id, ok := strings.CutPrefix(base, "/channels/"); ok && uuid.MatchString(id) {
 		return id, nil
+	}
+	userID, ok := strings.CutPrefix(base, "/users/")
+	if !ok || !uuid.MatchString(userID) {
+		return "", errors.New("invalid DM target")
+	}
+	if !create {
+		channels, err := c.dmChannels(ctx)
+		if err != nil {
+			return "", err
+		}
+		for _, ch := range channels {
+			if ch.UserID == userID && uuid.MatchString(ch.ID) {
+				return ch.ID, nil
+			}
+		}
+		return "", errors.New("this Bot has no existing DM with that user")
 	}
 	var dm struct{ ID string }
 	if err := c.get(ctx, base+"/dm-channel", nil, &dm); err != nil {
@@ -124,7 +143,7 @@ func (c *client) prepare(ctx context.Context, in send) (draft, error) {
 		in.Content = strings.Join(names, " ") + "\n" + in.Content
 	}
 	if in.Cite != "" || len(in.Attachments) > 0 {
-		dest, err := c.conversationID(ctx, path)
+		dest, err := c.conversationID(ctx, path, false)
 		if err != nil {
 			return d, err
 		}
@@ -164,19 +183,34 @@ func (c *client) preview(ctx context.Context, in send) (any, error) {
 	}
 	out := object{"text": c.readable(d.body.Content), "characters": utf8.RuneCountInString(d.body.Content), "explicitMentions": d.mentions,
 		"automaticEmbedding": d.body.Embed, "sent": false}
+	// Preserve the reviewed IDs even if a channel or group is renamed
+	// between preview and send. Supply one nonce per draft, not per retry.
+	if in.Nonce == "" {
+		in.Nonce = rand.Text()
+	}
+	in.Mention = nil
+	for _, entry := range d.mentions {
+		ref := entry.ID
+		if entry.Type == "group" {
+			ref = "group:" + ref
+		}
+		in.Mention = append(in.Mention, ref)
+	}
 	if in.DM != "" {
 		id := strings.TrimSuffix(strings.TrimPrefix(d.path, "/users/"), "/messages")
+		in.DM = id
 		var u user
 		if err := c.get(ctx, "/users/"+id, nil, &u); err != nil {
 			return nil, err
 		}
 		out["dmRecipient"] = u
 	} else {
-		id, err := c.conversationID(ctx, d.path)
+		id, err := c.conversationID(ctx, d.path, false)
 		if err != nil {
 			return nil, err
 		}
 		out["channelId"] = id
+		in.Channel = id
 		if all, err := c.allChannels(ctx); err == nil {
 			for _, ch := range all {
 				if ch.ID == id {
@@ -190,6 +224,10 @@ func (c *client) preview(ctx context.Context, in send) (any, error) {
 	if in.Embed {
 		out["warning"] = "traQ will resolve inline mentions at send time; recipients may be notified"
 	}
+	if strings.Contains(in.Content, "!{") {
+		out["embedWarning"] = "Raw traQ markup in content may notify people even when embed is false. Check the raw content and IDs."
+	}
+	out["sendArguments"] = in
 	return out, nil
 }
 
@@ -247,4 +285,62 @@ func (c *client) links(content string, kind string) []string {
 		}
 	}
 	return out
+}
+
+// A one-fragment edit keeps untouched embeds exactly as stored, including
+// their original IDs. Never resolve mentions again during a correction.
+type patchInput struct {
+	messageRef
+	OldText  string `json:"oldText" jsonschema:"A unique literal fragment from the current Markdown"`
+	NewText  string `json:"newText" jsonschema:"Replacement Markdown with no automatic mention expansion"`
+	Expected string `json:"expectedUpdatedAt,omitempty" jsonschema:"Required for apply; use timestamp from preview"`
+	Apply    bool   `json:"apply,omitempty" jsonschema:"Defaults to a preview with no change"`
+}
+
+func (c *client) patchMessage(ctx context.Context, in patchInput) (any, error) {
+	if in.OldText == "" || in.OldText == in.NewText {
+		return nil, errors.New("provide a nonempty oldText and a different newText")
+	}
+	if in.Apply && in.Expected == "" {
+		return nil, errors.New("preview first and pass expectedUpdatedAt")
+	}
+	m, err := c.one(ctx, in.Message)
+	if err != nil {
+		return nil, err
+	}
+	if m.UserID != c.me {
+		return nil, errors.New("only the Bot's own messages can be edited")
+	}
+	if in.Expected != "" && in.Expected != m.UpdatedAt {
+		return nil, errors.New("message changed; preview again")
+	}
+	start := strings.Index(m.Content, in.OldText)
+	if start < 0 || start != strings.LastIndex(m.Content, in.OldText) {
+		return nil, errors.New("oldText must match exactly once; use get_message with raw=true")
+	}
+	end := start + len(in.OldText)
+	for _, loc := range embed.FindAllStringIndex(m.Content, -1) {
+		if start < loc[1] && end > loc[0] {
+			return nil, errors.New("cannot patch an embed; use edit_message with the full Markdown")
+		}
+	}
+	body := compose{Content: m.Content[:start] + in.NewText + m.Content[end:]}
+	if err := body.validate(); err != nil {
+		return nil, err
+	}
+	for _, kind := range []string{"messages", "files"} {
+		if !slices.Equal(c.links(m.Content, kind), c.links(body.Content, kind)) {
+			return nil, errors.New("patch would change a quote or attachment; use edit_message")
+		}
+	}
+	result := object{"url": c.origin + "/messages/" + m.ID, "applied": in.Apply}
+	if !in.Apply {
+		result["expectedUpdatedAt"] = m.UpdatedAt
+		result["preview"] = c.readable(body.Content)
+		return result, nil
+	}
+	if _, err := c.change(ctx, "PUT", "/messages/"+m.ID, nil, body); err != nil {
+		return nil, err
+	}
+	return result, nil
 }

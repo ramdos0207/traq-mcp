@@ -17,8 +17,44 @@ type patchProfile struct {
 }
 
 func (t tools) peopleTools() {
-	tool(t, "get_me", "Identify the Bot and inspect its traQ permissions, profile, tags and groups.", read, func(ctx context.Context, _ empty) (any, error) {
-		return t.fetch(ctx, "/users/me", nil)
+	tool(t, "get_me", "Inspect the Bot's identity, traQ permissions, MCP access and WebSocket status. Optionally check membership in one channel.", read, func(ctx context.Context, in struct {
+		Channel string `json:"channel,omitempty" jsonschema:"Check if this Bot has joined #path or channel UUID for events"`
+	}) (any, error) {
+		var me object
+		if err := t.get(ctx, "/users/me", nil, &me); err != nil {
+			return nil, err
+		}
+		if me == nil || me["bot"] != true || me["id"] != t.me {
+			return nil, errors.New("Bot identity changed; restart traq-mcp")
+		}
+		conn := object{"readOnly": t.readOnly, "origin": t.origin, "version": version, "eventsEnabled": t.events != nil, "membershipConfigured": t.botID != ""}
+		if t.events != nil {
+			t.events.mu.Lock()
+			conn["connected"] = t.events.connected
+			conn["disconnects"] = t.events.disconnects
+			conn["bufferedEvents"] = len(t.events.items)
+			t.events.mu.Unlock()
+		}
+		if in.Channel != "" {
+			id, err := t.channelID(ctx, in.Channel)
+			if err != nil {
+				return nil, err
+			}
+			var bots []struct{ BotUserID string }
+			if err := t.get(ctx, "/channels/"+id+"/bots", nil, &bots); err != nil {
+				return nil, err
+			}
+			joined := false
+			for _, bot := range bots {
+				if bot.BotUserID == t.me {
+					joined = true
+					break
+				}
+			}
+			conn["membership"] = object{"channelId": id, "joined": joined}
+		}
+		me["mcp"] = conn
+		return me, nil
 	})
 	tool(t, "get_user", "Read a user's profile, tags, stats, icon or Bot DM channel ID.", read, func(ctx context.Context, in struct {
 		Page
@@ -34,7 +70,13 @@ func (t tools) peopleTools() {
 		case "", "profile":
 		case "stats":
 			return t.stats(ctx, path+"/stats", nil, in.Page)
-		case "tags", "dm-channel":
+		case "dm-channel":
+			dm, err := t.conversationID(ctx, path+"/messages", false)
+			if err != nil {
+				return nil, err
+			}
+			return object{"id": dm, "userId": id}, nil
+		case "tags":
 			path += "/" + in.Section
 		case "icon":
 			return t.media(ctx, path+"/icon", "image")
