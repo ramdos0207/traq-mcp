@@ -17,6 +17,7 @@ import (
 type object = map[string]any
 
 type client struct {
+	events                   *inbox
 	origin, token, botID, me string
 	http                     *http.Client
 	users                    cache[user]
@@ -50,6 +51,10 @@ func newAPI(origin, token, botID string) (*client, error) {
 // Paths are assembled from fixed routes and validated IDs only. Never pass an
 // input URL, incoming authorization header or upstream response body to errors.
 func (c *client) request(ctx context.Context, method, path string, q url.Values, body io.Reader, kind string) (*http.Response, error) {
+	return c.requestRange(ctx, method, path, q, body, kind, "")
+}
+
+func (c *client) requestRange(ctx context.Context, method, path string, q url.Values, body io.Reader, kind, byteRange string) (*http.Response, error) {
 	address := c.origin + "/api/v3" + path
 	if len(q) > 0 {
 		address += "?" + q.Encode()
@@ -60,6 +65,10 @@ func (c *client) request(ctx context.Context, method, path string, q url.Values,
 	}
 	req.Header.Set("Authorization", "Bearer "+c.token)
 	req.Header.Set("User-Agent", "traq-mcp/"+version)
+	if byteRange != "" {
+		req.Header.Set("Range", byteRange)
+		req.Header.Set("Accept-Encoding", "identity")
+	}
 	if kind != "" {
 		req.Header.Set("Content-Type", kind)
 	}

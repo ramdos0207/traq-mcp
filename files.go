@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"mime"
 	"mime/multipart"
 	"net/http"
@@ -52,13 +53,39 @@ func (c *client) media(ctx context.Context, path, format string) (any, error) {
 		}
 		s := string(data)
 		return object{"text": crop(s, 60000), "truncated": utf8.RuneCountInString(s) > 60000}, nil
-	case "base64":
-		if len(data) > 256<<10 {
-			return nil, errors.New("base64 output limited to 256 KiB")
-		}
-		return object{"data": base64.StdEncoding.EncodeToString(data), "type": kind}, nil
 	}
 	return nil, errors.New("invalid format")
+}
+
+func (c *client) fileChunk(ctx context.Context, path string, offset int64) (any, error) {
+	const chunk = 256 << 10
+	if offset < 0 || offset > 1<<40 {
+		return nil, errors.New("invalid byte offset")
+	}
+	resp, err := c.requestRange(ctx, "GET", path, nil, nil, "", fmt.Sprintf("bytes=%d-%d", offset, offset+chunk-1))
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	data, err := bounded(resp.Body, chunk)
+	if err != nil {
+		return nil, err
+	}
+	total := int64(len(data))
+	if resp.StatusCode == http.StatusPartialContent {
+		var from, to int64
+		n, err := fmt.Sscanf(resp.Header.Get("Content-Range"), "bytes %d-%d/%d", &from, &to, &total)
+		if err != nil || n != 3 || from != offset || to != offset+int64(len(data))-1 || to >= total {
+			return nil, errors.New("unexpected file range")
+		}
+	} else if offset != 0 {
+		return nil, errors.New("file storage does not support ranges")
+	}
+	out := object{"data": base64.StdEncoding.EncodeToString(data), "offset": offset, "size": total, "type": resp.Header.Get("Content-Type")}
+	if next := offset + int64(len(data)); next < total {
+		out["nextOffset"] = next
+	}
+	return out, nil
 }
 
 func (c *client) upload(ctx context.Context, method, path, filename, kind string, data []byte, fields map[string]string) (any, error) {
@@ -145,20 +172,28 @@ func (t tools) fileTools() {
 	})
 	tool(t, "get_file", "Read file metadata or preview a thumbnail, image, audio or UTF-8 text. Use metadata first for large files.", read, func(ctx context.Context, in struct {
 		fileRef
-		Format string `json:"format,omitempty" jsonschema:"meta (default), thumbnail, image, audio, text (3 MiB max) or base64 (256 KiB max)"`
+		Format string `json:"format,omitempty" jsonschema:"meta (default), thumbnail, image, audio, text (3 MiB max) or base64 (256 KiB pages)"`
+		Offset int64  `json:"offset,omitempty" jsonschema:"Byte offset for base64, from nextOffset"`
 	}) (any, error) {
 		id, err := t.refID("files", in.File)
 		if err != nil {
 			return nil, err
 		}
 		path := "/files/" + id
+		if in.Offset != 0 && in.Format != "base64" {
+			return nil, errors.New("offset requires base64")
+		}
 		switch in.Format {
 		case "", "meta":
 			return t.fetch(ctx, path+"/meta", nil)
 		case "thumbnail":
 			return t.media(ctx, path+"/thumbnail", "image")
-		default:
+		case "base64":
+			return t.fileChunk(ctx, path, in.Offset)
+		case "image", "audio", "text":
 			return t.media(ctx, path, in.Format)
+		default:
+			return nil, errors.New("unknown file format")
 		}
 	})
 	tool(t, "upload_file", "Upload to a channel or DM. Returns a file link without posting it. To share, include the link in send_message.", add, func(ctx context.Context, in struct {
@@ -183,18 +218,9 @@ func (t tools) fileTools() {
 		if err != nil {
 			return nil, err
 		}
-		var id string
-		if in.DM != "" {
-			var dm struct{ ID string }
-			if err := t.get(ctx, strings.TrimSuffix(path, "/messages")+"/dm-channel", nil, &dm); err != nil {
-				return nil, err
-			}
-			id = dm.ID
-		} else {
-			id = strings.TrimSuffix(strings.TrimPrefix(path, "/channels/"), "/messages")
-		}
-		if !uuid.MatchString(id) {
-			return nil, errors.New("no destination channel")
+		id, err := t.conversationID(ctx, path)
+		if err != nil {
+			return nil, err
 		}
 		return t.upload(ctx, "POST", "/files", in.Name, in.MIME, data, map[string]string{"channelId": id})
 	})

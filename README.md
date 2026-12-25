@@ -7,10 +7,10 @@ traQ の Bot として動く MCP サーバー。Go 製で、Streamable HTTP と 
 | 用途 | ツール |
 | --- | --- |
 | チャンネル、ユーザー、グループ、スタンプの検索 | `find_channels`, `find_users`, `find_groups`, `find_stamps` |
-| メッセージと DM | `search_messages`, `list_messages`, `get_message`, `message_context`, `list_dms` |
+| メッセージと DM | `bot_inbox`, `bot_events`, `search_messages`, `list_messages`, `get_message`, `message_context`, `list_dms` |
 | 会話の把握 | `activity`, `channel_digest`, `trace_quotes`, `tally_reactions` |
-| 投稿とピン | `send_message`, `edit_message`, `delete_message`, `list_pins`, `set_pin` |
-| スタンプ | `get_stamp`, `my_stamps`, `list_reactions`, `add_reaction`, `remove_reaction` |
+| 投稿とピン | `preview_message`, `send_message`, `edit_message`, `delete_message`, `list_pins`, `set_pin` |
+| スタンプ | `create_poll`, `find_reacted_messages`, `get_stamp`, `my_stamps`, `list_reactions`, `add_reaction`, `remove_reaction` |
 | チャンネル管理と Qall | `get_channel`, `channel_events`, `set_channel_topic`, `update_subscribers`, `set_bot_membership`, `qall_rooms` |
 | プロフィールとタグ | `get_me`, `get_user`, `update_profile`, `set_icon`, `get_tag`, `update_tag` |
 | グループ | `get_group`, `create_group`, `edit_group`, `update_group_member`, `delete_group` |
@@ -70,6 +70,23 @@ echo '{"channel":"#general","limit":5}' | traq-client -call list_messages
 
 `traq-client` を引数なしで起動すると、リモートのツール、リソース、プロンプトを stdio に中継します。クライアントの `command` にバイナリの絶対パス、`args` に `["-url", "https://mcp.example.org/mcp", "-key-file", "/absolute/path/to/key"]` を設定できます。キーは権限 600 のファイルで管理してください。
 
+### ローカルのファイル操作
+
+```sh
+traq-client -upload ./notes.md -channel '#project/example'
+traq-client -upload ./figure.png -dm '@login'
+traq-client -download 'https://q.trap.jp/files/<UUID>' -out ./result.png
+```
+
+アップロードはファイルを保存してリンクを返すところまでです。送信するには `send_message` の `attachments` に同じ会話のファイル URL を配列で渡します。ダウンロードは最大 30 MiB で、新しいファイルだけを作成します。ローカルパスを扱えるのは CLI 操作時だけです。
+
+### 実用例
+
+- `preview_message` に `{"channel":"#project/example","content":"確認をお願いします","mention":["@login"]}` を渡すと、送信せずに宛先や明示的なメンションを確認できます。同じ引数で `send_message` を呼ぶと実際に投稿します。`mention` は `group:名前` も指定できます。`embed` との併用はできません。
+- `create_poll` では `question` に質問、`options` に `[{"stamp":"yes","label":"参加"},{"stamp":"no","label":"欠席"}]` のような選択肢を指定します。スタンプは環境に存在するものを使います。結果の `tallyArguments` を `tally_reactions` に渡すと Bot の初期スタンプを除外できます。`group` を付けると現在のメンバーと照合できます。
+- `find_reacted_messages` は `stamp`、`by`、`minUsers` で絞り込みます。`rankByUsers` の順位は取得したページ内のものです。該当なしでも `nextOffset` があれば続きがあります。
+- `bot_inbox` は過去24時間のメンションを取得します。`includeGroups` で所属グループ宛て、`includeDMs` で DM も対象とします。既読状態は扱いません。
+
 ## サーバーを起動する
 
 Go 1.25 以上を使います。traQ の Bot 管理画面から取得したアクセストークンを使い、Bot のイベント購読や受信サーバーは不要です。起動時に `/users/me` で Bot かどうかを確認します。
@@ -91,6 +108,7 @@ set +a
 | `TRAQ_BOT_TOKEN` | 必須。Bot の Access Token |
 | `TRAQ_ORIGIN` | 既定は `https://q.trap.jp`。`/api/v3` を付けない |
 | `TRAQ_BOT_ID` | 任意。Bot 管理画面の Bot ID。設定した場合のみ参加・退出ツールを追加 |
+| `TRAQ_EVENTS` | `true` で WebSocket モードの Bot イベントを受信。既定は無効 |
 | `MCP_CLAUDE_KEY`, `MCP_LOCAL_KEY` | それぞれ独立した読み書き用キー |
 | `MCP_READ_KEY` | 読み取り用キー。書き込みツールは登録されない |
 | `MCP_READ_ONLY` | `true` で全接続を読み取り専用に固定 |
@@ -102,6 +120,17 @@ docker run --rm --read-only --env-file .env -p 127.0.0.1:8080:8080 ghcr.io/ramdo
 ```
 
 GitHub Actions は main 更新時に linux/amd64 と linux/arm64 向けのイメージを GHCR に配布します。運用時は digest を固定してください。
+
+## Bot イベント
+
+WebSocket モードで Bot を作り、traQ 側で必要なイベントだけを購読します。`TRAQ_EVENTS=true` で `bot_events` が追加されます。参加チャンネルの投稿は `MESSAGE_CREATED`、DM は `DIRECT_MESSAGE_CREATED`、Bot の投稿へのリアクションは `BOT_MESSAGE_STAMPS_UPDATED` です。`MENTION_MESSAGE_CREATED` 購読による通知も traQ からは `MESSAGE_CREATED` として届きます。
+
+```sh
+traq-client -follow                          # 今から発生するイベントを JSON Lines で読む
+traq-client -follow -after '<前回の id>'     # 続きから読む
+```
+
+本文を除いたイベント識別情報をプロセス内に直近 256 件だけ保持します。`nextCursor` を次回の `after` に渡してください。`waitSeconds` は最大 20 秒です。通信断、Pod の切り替え、上限超過で履歴が欠ける場合があります。`connected`、`disconnects`、`cursorExpired` を確認し、必要なら `list_messages` で補ってください。イベントの取得は自動返信を行いません。
 
 ## 利用上の注意
 

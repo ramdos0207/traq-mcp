@@ -2,10 +2,8 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"net/url"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -40,18 +38,6 @@ type rendered struct {
 	Truncated bool           `json:"truncated,omitempty"`
 	Pinned    bool           `json:"pinned,omitempty"`
 	Reactions map[string]int `json:"reactions,omitempty"`
-}
-
-var embed = regexp.MustCompile(`!\{[^{}\n]{1,600}\}`)
-
-func readable(content string) string {
-	return embed.ReplaceAllStringFunc(content, func(s string) string {
-		var entity struct{ Type, Raw, ID string }
-		if json.Unmarshal([]byte(s[1:]), &entity) == nil && entity.Raw != "" && uuid.MatchString(entity.ID) {
-			return entity.Raw
-		}
-		return s
-	})
 }
 
 // Catalog failures should never hide a successfully retrieved conversation.
@@ -95,7 +81,7 @@ func (c *client) render(ctx context.Context, messages []message, length int) []r
 		}
 	}
 	for _, m := range messages {
-		text := readable(m.Content)
+		text := c.readable(m.Content)
 		item := rendered{ID: m.ID, URL: c.origin + "/messages/" + m.ID, Author: users[m.UserID], Channel: channels[m.ChannelID],
 			CreatedAt: m.CreatedAt, Text: crop(text, length), Truncated: utf8.RuneCountInString(text) > length, Pinned: m.Pinned}
 		if m.UpdatedAt != m.CreatedAt {
@@ -307,71 +293,6 @@ func (c *client) search(ctx context.Context, in searchInput) (any, error) {
 	return out, nil
 }
 
-type compose struct {
-	Content string `json:"content" jsonschema:"traQ Markdown, up to 10000 characters"`
-	Embed   bool   `json:"embed,omitempty" jsonschema:"Resolve @mentions and #channels; may notify people. Defaults to false"`
-	Nonce   string `json:"nonce,omitempty" jsonschema:"Unique deduplication key. Reuse for retries only"`
-}
-
-func (d compose) validate() error {
-	if strings.TrimSpace(d.Content) == "" || utf8.RuneCountInString(d.Content) > 10000 {
-		return errors.New("content must be 1-10000 characters")
-	}
-	if len(d.Nonce) > 128 {
-		return errors.New("nonce too long")
-	}
-	return nil
-}
-
-type send struct {
-	destination
-	compose
-	Cite string `json:"cite,omitempty" jsonschema:"Prepend a message permalink from the same conversation"`
-}
-type edit struct {
-	messageRef
-	compose
-	ExpectedUpdatedAt string `json:"expectedUpdatedAt,omitempty" jsonschema:"Abort if the last update no longer matches this timestamp"`
-}
-
-func (c *client) send(ctx context.Context, in send) (any, error) {
-	path, err := c.messagePath(ctx, in.destination)
-	if err != nil {
-		return nil, err
-	}
-	if in.Cite != "" {
-		m, err := c.one(ctx, in.Cite)
-		if err != nil {
-			return nil, err
-		}
-		if in.DM != "" {
-			var dm struct{ ID string }
-			if err := c.get(ctx, strings.TrimSuffix(path, "/messages")+"/dm-channel", nil, &dm); err != nil {
-				return nil, err
-			}
-			if dm.ID != m.ChannelID {
-				return nil, errors.New("citation belongs to a different DM")
-			}
-		} else if path != "/channels/"+m.ChannelID+"/messages" {
-			return nil, errors.New("citation belongs to another channel")
-		}
-		in.Content = c.origin + "/messages/" + m.ID + "\n" + in.Content
-	}
-	if err := in.validate(); err != nil {
-		return nil, err
-	}
-	data, err := c.change(ctx, "POST", path, nil, in.compose)
-	if err != nil {
-		return nil, err
-	}
-	if out, ok := data.(object); ok {
-		if id, ok := out["id"].(string); ok {
-			out["url"] = c.origin + "/messages/" + id
-		}
-	}
-	return data, nil
-}
-
 func (t tools) messageTools() {
 	tool(t, "search_messages", "Full-text search or filter public messages. Use citation to follow replies. Results have permalinks; use get_message for full text.", read, t.search)
 	tool(t, "list_messages", "Read a channel or the Bot's DM with a user. Newest first by default. Follow nextOffset for more.", read, t.history)
@@ -381,12 +302,15 @@ func (t tools) messageTools() {
 			return nil, err
 		}
 		result := object{"message": t.render(ctx, []message{m}, 10000)[0]}
+		result["files"] = t.links(m.Content, "files")
+		result["quotes"] = t.links(m.Content, "messages")
 		if in.Raw {
 			result["raw"] = m
 		}
 		return result, nil
 	})
 	tool(t, "message_context", "Read a message and the conversation immediately before and after it, in chronological order.", read, t.context)
+	tool(t, "preview_message", "Resolve the recipients, same-channel attachments and quote of a draft without posting. Use the same arguments as send_message.", read, t.preview)
 	tool(t, "send_message", "Post as the Bot to exactly one channel or DM. Optional same-conversation quote. Only send at the user's request.", add, t.send)
 	tool(t, "edit_message", "Replace the entire text of a Bot-authored message. Preserve any existing links and embeds.", modify, func(ctx context.Context, in edit) (any, error) {
 		if err := in.validate(); err != nil {

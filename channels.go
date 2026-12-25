@@ -16,7 +16,9 @@ type channelRef struct {
 func (t tools) channelTools() {
 	tool(t, "get_channel", "Get channel information including topic, children and flags. Select another section for stats, viewers, subscribers, path or bots.", read, func(ctx context.Context, in struct {
 		channelRef
-		Section string `json:"section,omitempty" jsonschema:"info (default), topic, path, stats, bots, subscribers or viewers"`
+		Page
+		ExcludeDeleted bool   `json:"excludeDeleted,omitempty" jsonschema:"Exclude deleted posts from stats"`
+		Section        string `json:"section,omitempty" jsonschema:"info (default), topic, path, stats, bots, subscribers or viewers"`
 	}) (any, error) {
 		id, err := t.channelID(ctx, in.Channel)
 		if err != nil {
@@ -25,28 +27,16 @@ func (t tools) channelTools() {
 		path := "/channels/" + id
 		switch in.Section {
 		case "", "info":
-		case "path", "topic", "stats", "bots", "viewers", "subscribers":
-			path += "/" + in.Section
+			return t.channelDetails(ctx, id, in.Page)
+		case "path", "topic":
+			return t.fetch(ctx, path+"/"+in.Section, nil)
+		case "stats":
+			return t.stats(ctx, path+"/stats", url.Values{"exclude-deleted-messages": {strconv.FormatBool(in.ExcludeDeleted)}}, in.Page)
+		case "bots", "viewers", "subscribers":
+			return t.channelPeople(ctx, path+"/"+in.Section, in.Section, in.Page)
 		default:
 			return nil, errors.New("invalid channel section")
 		}
-		result, err := t.fetch(ctx, path, nil)
-		if err != nil {
-			return nil, err
-		}
-		if in.Section == "subscribers" {
-			if ids, ok := result.([]any); ok {
-				users := t.names(ctx)
-				entries := make([]object, 0, len(ids))
-				for _, v := range ids {
-					if uid, ok := v.(string); ok {
-						entries = append(entries, object{"id": uid, "name": users[uid]})
-					}
-				}
-				return entries, nil
-			}
-		}
-		return result, nil
 	})
 	tool(t, "list_pins", "Read pinned messages with author, text, permalink, and who pinned them.", read, func(ctx context.Context, in channelRef) (any, error) {
 		id, err := t.channelID(ctx, in.Channel)
@@ -95,13 +85,13 @@ func (t tools) channelTools() {
 		Page
 		Query string `json:"query,omitempty"`
 	}) (any, error) {
-		var res struct{ DM []struct{ ID, UserID string } }
-		if err := t.get(ctx, "/channels", url.Values{"include-dm": {"true"}}, &res); err != nil {
+		dms, err := t.dmChannels(ctx)
+		if err != nil {
 			return nil, err
 		}
 		users := t.names(ctx)
-		out := make([]object, 0, len(res.DM))
-		for _, dm := range res.DM {
+		out := make([]object, 0, len(dms))
+		for _, dm := range dms {
 			if matches(in.Query, users[dm.UserID]) {
 				out = append(out, object{"channelId": dm.ID, "userId": dm.UserID, "user": users[dm.UserID]})
 			}
@@ -126,9 +116,7 @@ func (t tools) channelTools() {
 		}
 		return t.render(ctx, items, 700), nil
 	})
-	tool(t, "qall_rooms", "List current Qall voice rooms and participants.", read, func(ctx context.Context, _ empty) (any, error) {
-		return t.fetch(ctx, "/qall/rooms", nil)
-	})
+	tool(t, "qall_rooms", "List active Qall voice rooms with participant names, optionally filtered by channel or user.", read, t.rooms)
 	tool(t, "set_channel_topic", "Replace a public channel topic. An empty string clears it.", modify, func(ctx context.Context, in struct {
 		channelRef
 		Topic    string  `json:"topic"`

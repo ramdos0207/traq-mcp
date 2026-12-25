@@ -60,6 +60,14 @@ func run(ctx context.Context, listen string) error {
 		return errors.New("TRAQ_BOT_TOKEN must belong to a traQ Bot")
 	}
 	api.me = me.ID
+	events, err := strconv.ParseBool(envDefault("TRAQ_EVENTS", "false"))
+	if err != nil {
+		return errors.New("invalid TRAQ_EVENTS")
+	}
+	if events {
+		api.events = &inbox{items: make([]botEvent, 0, 256), changed: make(chan struct{})}
+		go api.watch(ctx)
+	}
 	if listen == "" {
 		return newServer(api, readOnly).Run(ctx, &mcp.StdioTransport{})
 	}

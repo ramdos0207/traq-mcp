@@ -242,6 +242,34 @@ type findGroups struct {
 	Type   string `json:"type,omitempty"`
 }
 
+// Keep the catalog's deterministic order within matches of the same rank.
+// An exact :name: or @login should never be pushed off the first page.
+func ranked[T any](items []T, query string, label func(T) string, p Page) (any, error) {
+	if query == "" {
+		return page(items, p)
+	}
+	key := strings.ToLower(query)
+	var buckets [4][]T
+	for _, item := range items {
+		name := strings.ToLower(label(item))
+		rank := 3
+		switch {
+		case name == key:
+			rank = 0
+		case strings.HasPrefix(name, key):
+			rank = 1
+		case strings.Contains(name, key):
+			rank = 2
+		}
+		buckets[rank] = append(buckets[rank], item)
+	}
+	ordered := make([]T, 0, len(items))
+	for _, bucket := range buckets {
+		ordered = append(ordered, bucket...)
+	}
+	return page(ordered, p)
+}
+
 func (t tools) directoryTools() {
 	tool(t, "find_channels", "Browse public channels by full path, topic or parent. Returns #paths and IDs.", read, func(ctx context.Context, in findChannels) (any, error) {
 		if in.Refresh {
@@ -269,7 +297,7 @@ func (t tools) directoryTools() {
 				parts = append(parts, r)
 			}
 		}
-		return page(parts, in.Page)
+		return ranked(parts, strings.TrimPrefix(in.Query, "#"), func(ch channel) string { return strings.TrimPrefix(ch.Path, "#") }, in.Page)
 	})
 	tool(t, "find_users", "Find accounts by login or display name, optionally filter to online users, humans or bots.", read, func(ctx context.Context, in findUsers) (any, error) {
 		if in.Refresh {
@@ -294,7 +322,7 @@ func (t tools) directoryTools() {
 				out = append(out, r)
 			}
 		}
-		return page(out, in.Page)
+		return ranked(out, strings.TrimPrefix(in.Query, "@"), func(u user) string { return u.Name }, in.Page)
 	})
 	tool(t, "find_stamps", "Search original and Unicode stamps by name or creator.", read, func(ctx context.Context, in findStamps) (any, error) {
 		if in.Refresh {
@@ -321,7 +349,7 @@ func (t tools) directoryTools() {
 				out = append(out, r)
 			}
 		}
-		return page(out, in.Page)
+		return ranked(out, strings.Trim(in.Query, ":"), func(s stamp) string { return s.Name }, in.Page)
 	})
 	tool(t, "find_groups", "Find user groups by name, description, type or member.", read, func(ctx context.Context, in findGroups) (any, error) {
 		if in.Refresh {
@@ -351,7 +379,7 @@ func (t tools) directoryTools() {
 				out = append(out, g)
 			}
 		}
-		return page(out, in.Page)
+		return ranked(out, strings.TrimPrefix(in.Query, "@"), func(g group) string { return g.Name }, in.Page)
 	})
 }
 

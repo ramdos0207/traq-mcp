@@ -3,6 +3,7 @@ module github.com/ramdos0207/traq-mcp
 go 1.25.0
 
 require (
+	github.com/gorilla/websocket v1.5.3
 	github.com/modelcontextprotocol/go-sdk v1.9.1
 	golang.org/x/time v0.15.0
 )

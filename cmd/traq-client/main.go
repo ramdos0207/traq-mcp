@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -20,12 +21,49 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-type bearer struct{ value string }
+type bearer struct {
+	value     string
+	transport http.RoundTripper
+}
 
 func (b bearer) RoundTrip(r *http.Request) (*http.Response, error) {
 	req := r.Clone(r.Context())
 	req.Header.Set("Authorization", "Bearer "+b.value)
-	return http.DefaultTransport.RoundTrip(req)
+	return b.transport.RoundTrip(req)
+}
+
+// Only override TCP dialing. HTTP Host, TLS SNI and certificate verification
+// still use the endpoint's hostname. Never retry a submitted write.
+func transport(origins string) (*http.Transport, error) {
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	if origins == "" {
+		return tr, nil
+	}
+	ips := strings.Split(origins, ",")
+	for _, ip := range ips {
+		if net.ParseIP(ip) == nil {
+			return nil, errors.New("expected comma-separated IP addresses for -resolve")
+		}
+	}
+	tr.Proxy = nil
+	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		_, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, err
+		}
+		dialer := net.Dialer{Timeout: 4 * time.Second}
+		for _, ip := range ips {
+			conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(ip, port))
+			if err == nil {
+				return conn, nil
+			}
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+		}
+		return nil, errors.New("no configured ingress answered")
+	}
+	return tr, nil
 }
 
 func main() {
@@ -36,10 +74,27 @@ func main() {
 
 func run() error {
 	endpoint := flag.String("url", os.Getenv("TRAQ_MCP_URL"), "HTTPS URL of traq-mcp")
+	origins := flag.String("resolve", os.Getenv("TRAQ_MCP_RESOLVE"), "optional direct ingress IP addresses, comma-separated")
 	keyFile := flag.String("key-file", "", "private file containing just the MCP key (otherwise TRAQ_MCP_KEY)")
 	check := flag.Bool("check", false, "verify the bot identity and list available tools")
 	call := flag.String("call", "", "invoke one tool, reading JSON arguments from stdin")
+	sendFile := flag.String("upload", "", "upload a local file without posting")
+	channel := flag.String("channel", "", "channel path or UUID for -upload")
+	dm := flag.String("dm", "", "recipient login or UUID for a DM upload")
+	ref := flag.String("download", "", "download a traQ file UUID or URL")
+	out := flag.String("out", "", "new file to create for -download")
+	watch := flag.Bool("follow", false, "print new Bot event metadata as JSON lines")
+	after := flag.String("after", "now", "starting cursor for -follow")
 	flag.Parse()
+	actions := 0
+	for _, active := range []bool{*check, *call != "", *sendFile != "", *ref != "", *watch} {
+		if active {
+			actions++
+		}
+	}
+	if actions > 1 || flag.NArg() != 0 {
+		return errors.New("select one action; see -help")
+	}
 	u, err := url.Parse(*endpoint)
 	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
 		return errors.New("provide an HTTPS -url or TRAQ_MCP_URL")
@@ -67,7 +122,12 @@ func run() error {
 	if len(key) < 32 || strings.ContainsAny(key, " \t\n\r") {
 		return errors.New("expected a single MCP key in TRAQ_MCP_KEY or -key-file")
 	}
-	httpClient := &http.Client{Transport: bearer{key}, Timeout: 70 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	tr, err := transport(*origins)
+	if err != nil {
+		return err
+	}
+	defer tr.CloseIdleConnections()
+	httpClient := &http.Client{Transport: bearer{key, tr}, Timeout: 70 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	impl := &mcp.Implementation{Name: "traq-client", Version: "1.0.0"}
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer cancel()
@@ -78,6 +138,15 @@ func run() error {
 		return fmt.Errorf("connect to traq-mcp: %w", err)
 	}
 	defer session.Close()
+	if *sendFile != "" {
+		return upload(ctx, session, *sendFile, *channel, *dm)
+	}
+	if *ref != "" {
+		return download(ctx, session, *ref, *out)
+	}
+	if *watch {
+		return follow(ctx, session, *after)
+	}
 	if *check {
 		var names []string
 		for item, err := range session.Tools(ctx, nil) {
@@ -109,23 +178,13 @@ func run() error {
 		if err := json.Unmarshal(data, &args); err != nil || args == nil {
 			return errors.New("expected a JSON object on stdin")
 		}
-		result, err := session.CallTool(ctx, &mcp.CallToolParams{Name: *call, Arguments: args})
+		result, err := invoke(ctx, session, *call, args)
 		if err != nil {
 			return err
 		}
-		if result.IsError {
-			if len(result.Content) > 0 {
-				if msg, ok := result.Content[0].(*mcp.TextContent); ok {
-					return errors.New(msg.Text)
-				}
-			}
-			return errors.New("tool failed")
-		}
-		if result.StructuredContent != nil {
-			return json.NewEncoder(os.Stdout).Encode(result.StructuredContent)
-		}
-		return json.NewEncoder(os.Stdout).Encode(result.Content)
+		return json.NewEncoder(os.Stdout).Encode(result)
 	}
+
 	proxy := mcp.NewServer(impl, &mcp.ServerOptions{Instructions: session.InitializeResult().Instructions})
 	for item, err := range session.Tools(ctx, nil) {
 		if err != nil {

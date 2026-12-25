@@ -21,6 +21,7 @@ func (t tools) peopleTools() {
 		return t.fetch(ctx, "/users/me", nil)
 	})
 	tool(t, "get_user", "Read a user's profile, tags, stats, icon or Bot DM channel ID.", read, func(ctx context.Context, in struct {
+		Page
 		User    string `json:"user" jsonschema:"@login or UUID"`
 		Section string `json:"section,omitempty" jsonschema:"profile, stats, tags, icon or dm-channel"`
 	}) (any, error) {
@@ -31,7 +32,9 @@ func (t tools) peopleTools() {
 		path := "/users/" + id
 		switch in.Section {
 		case "", "profile":
-		case "stats", "tags", "dm-channel":
+		case "stats":
+			return t.stats(ctx, path+"/stats", nil, in.Page)
+		case "tags", "dm-channel":
 			path += "/" + in.Section
 		case "icon":
 			return t.media(ctx, path+"/icon", "image")

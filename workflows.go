@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -98,7 +97,6 @@ func (c *client) quotes(ctx context.Context, in quotesInput) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	links := regexp.MustCompile(regexp.QuoteMeta(c.origin) + "/messages/([a-fA-F0-9-]{36})")
 	messages := []message{seed}
 	levels := map[string]int{seed.ID: 0}
 	type edge struct {
@@ -144,8 +142,8 @@ func (c *client) quotes(ctx context.Context, in quotesInput) (any, error) {
 				record(r, edge{r.ID, m.ID})
 			}
 		}
-		for _, match := range links.FindAllStringSubmatch(m.Content, -1) {
-			id := strings.ToLower(match[1])
+		for _, link := range c.links(m.Content, "messages") {
+			id := strings.TrimPrefix(link, c.origin+"/messages/")
 			if !uuid.MatchString(id) || id == m.ID {
 				continue
 			}
@@ -176,6 +174,7 @@ func (c *client) quotes(ctx context.Context, in quotesInput) (any, error) {
 
 type pollInput struct {
 	messageRef
+	Group      string   `json:"group,omitempty" jsonschema:"Optionally compare voters with this group's current members"`
 	Stamps     []string `json:"stamps,omitempty" jsonschema:"Restrict to these :stamp: names or IDs; omit for all"`
 	ExcludeBot bool     `json:"excludeSelf,omitempty" jsonschema:"Ignore this Bot's own reactions, e.g. seeded options"`
 }
@@ -244,10 +243,39 @@ func (c *client) poll(ctx context.Context, in pollInput) (any, error) {
 		}
 	}
 	slices.Sort(multiple)
-	return object{"url": c.origin + "/messages/" + m.ID, "voters": len(voters), "multipleChoices": multiple, "options": rows}, nil
+	result := object{"url": c.origin + "/messages/" + m.ID, "voters": len(voters), "multipleChoices": multiple, "options": rows}
+	if in.Group != "" {
+		id, err := c.groupID(ctx, in.Group)
+		if err != nil {
+			return nil, err
+		}
+		var members []struct{ ID string }
+		if err := c.get(ctx, "/groups/"+id+"/members", nil, &members); err != nil {
+			return nil, err
+		}
+		missing := []string{}
+		for _, member := range members {
+			name := names[member.ID]
+			if name == "" {
+				name = member.ID
+			}
+			if voters[name] == 0 {
+				missing = append(missing, name)
+			}
+		}
+		slices.Sort(missing)
+		result["group"] = object{"id": id, "size": len(members), "voted": len(members) - len(missing), "notVoted": missing}
+	}
+	return result, nil
 }
 
 func (t tools) workflows() {
+	tool(t, "create_poll", "Post a stamp poll as the Bot and seed each option. If missingReactions is nonempty use add_reaction for those stamps only; do not repost.", add, t.createPoll)
+	if t.events != nil {
+		tool(t, "bot_events", "Poll or wait for events subscribed by this WebSocket Bot. Use returned message links with get_message. Keeps 256 events in memory; check cursorExpired and connected.", read, t.events.read)
+	}
+	tool(t, "bot_inbox", "Review mentions of this Bot and optionally its DMs within a time window. Does not mark messages read.", read, t.recentInbox)
+	tool(t, "find_reacted_messages", "Find posts by stamp, by who reacted, or by popularity in a channel or DM. Scans 100 posts per page by default. Use nextOffset even if no matches.", read, t.reacted)
 	tool(t, "channel_digest", "Catch up on several channels in one call. Returns chronological excerpts, authors, links, and coverage per channel.", read, t.digest)
 	tool(t, "trace_quotes", "Trace outgoing message links and incoming citations across channels as a small graph, oldest first. Private replies may not be indexed.", read, t.quotes)
 	tool(t, "tally_reactions", "Count unique voters per stamp separately from total presses, including people who chose multiple options.", read, t.poll)
