@@ -7,7 +7,7 @@ traQ の Bot として動く MCP サーバー。Go 製で、Streamable HTTP と 
 | 用途 | ツール |
 | --- | --- |
 | チャンネル、ユーザー、グループ、スタンプの検索 | `find_channels`, `find_users`, `find_groups`, `find_stamps` |
-| メッセージと DM | `bot_inbox`, `bot_events`, `search_messages`, `list_messages`, `get_message`, `message_context`, `list_dms` |
+| メッセージと DM | `bot_inbox`, `bot_events`, `search_messages`, `search_mentions`, `list_messages`, `get_message`, `message_context`, `list_dms` |
 | 会話の把握 | `activity`, `channel_digest`, `trace_quotes`, `tally_reactions` |
 | 投稿とピン | `preview_message`, `send_message`, `patch_message`, `edit_message`, `delete_message`, `list_pins`, `set_pin` |
 | スタンプ | `create_poll`, `find_reacted_messages`, `get_stamp`, `my_stamps`, `list_reactions`, `add_reaction`, `remove_reaction` |
@@ -19,6 +19,7 @@ traQ の Bot として動く MCP サーバー。Go 製で、Streamable HTTP と 
 ### エージェントへの依頼例
 
 - 「#project/example の昨日の議論から決定事項、担当、期限、未決の点を抜き出して、根拠の投稿にリンクして」
+- 「直近7日間の @login 宛てのメンションを、グループ宛ても含めて探して」
 - 「このメッセージの前後と引用先を読んで、返信案だけ作って」
 - 「この投稿の :yes: と :no: を人数で集計して。連打は1票で、両方に投票した人を別に表示して」
 
@@ -90,6 +91,7 @@ export TRAQ_MCP_URL=https://mcp.example.org/mcp
 traq-client -check
 traq-client -check -channel '#project/example'
 traq-client -describe search_messages
+echo '{"user":"@login","after":"-7d"}' | traq-client -call search_mentions
 echo '{"channel":"#general","limit":5}' | traq-client -call list_messages
 ```
 
@@ -115,6 +117,8 @@ traq-client -export -dm '@login' -since -7d -out ./conversation.md
 
 ### 実用例
 
+- `search_mentions` に `{"user":"@login"}` を渡すと、公開チャンネルの全期間から、本人と現在の所属グループ宛てのメンションをまとめて検索します。加入前の投稿も含み、脱退済みのグループは対象外です。複数の宛先に一致する投稿も1件として返します。本人宛てだけを探すには `search_messages` に `{"to":["@login"]}` を渡します。
+- `search_mentions` では `search_messages` と同じく `channel`、`dm`、`after`、`before` などで絞り込めます。既定では新しい順に20件ずつ返します。続きは `nextOffset` を `offset` に渡し、検索上限の1万件に達したら期間を分けてください。
 - `preview_message` に `{"channel":"#project/example","content":"確認をお願いします","mention":["@login"]}` を渡すと、送信せずに宛先や明示的なメンションを確認できます。結果の `sendArguments` は宛先とメンションを ID に固定し、再試行用の `nonce` を補います。確認後、これを `send_message` に渡すと実際に投稿します。`mention` は `group:名前` も指定できます。`embed` との併用はできません。
 - `patch_message` に `message`、`oldText`、`newText` を指定すると、一か所だけ一致した文字列を置換したプレビューを返します。反映するときだけ `apply: true` とプレビュー結果の `expectedUpdatedAt` を追加します。引用や添付リンクを変える編集は `edit_message` で全文を指定します。更新日時は保存直前に確認しますが、traQ 側での同時編集は防げません。
 - `channel_digest` に `includeContext: true` を指定すると期間外も含め現在のトピックと直近3件のピンを別枠で返します。履歴の1投稿あたりの文字数を増やすには `list_messages` の `maxChars` を指定します。最大10,000文字です。

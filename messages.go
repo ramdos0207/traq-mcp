@@ -228,12 +228,21 @@ func (c *client) history(ctx context.Context, in history) (any, error) {
 }
 
 type searchInput struct {
+	searchFilters
+	To []string `json:"to,omitempty" jsonschema:"Explicit mention targets as @login, UUID or group:name. Use search_mentions to include a user's groups."`
+}
+
+type mentionSearchInput struct {
+	searchFilters
+	User string `json:"user" jsonschema:"Exact @login or user UUID"`
+}
+
+type searchFilters struct {
 	Page
 	Word           string   `json:"word,omitempty" jsonschema:"Full text query; use double quotes for a phrase"`
 	Channel        string   `json:"channel,omitempty" jsonschema:"Exact #path or channel UUID"`
 	DM             string   `json:"dm,omitempty" jsonschema:"Search the Bot's DM with @login instead of public channels"`
 	From           []string `json:"from,omitempty" jsonschema:"Authors as @login, UUID or group:name"`
-	To             []string `json:"to,omitempty" jsonschema:"Mentioned users or groups as @login, UUID or group:name"`
 	Citation       string   `json:"citation,omitempty" jsonschema:"Find posts quoting this message URL or UUID"`
 	After          string   `json:"after,omitempty" jsonschema:"RFC3339 or YYYY-MM-DD (midnight JST)"`
 	Before         string   `json:"before,omitempty" jsonschema:"RFC3339 or YYYY-MM-DD (midnight JST)"`
@@ -251,7 +260,7 @@ type hits struct {
 	Items []message `json:"hits"`
 }
 
-func (c *client) search(ctx context.Context, in searchInput) (any, error) {
+func (c *client) searchQuery(ctx context.Context, in searchFilters, to []string) (url.Values, error) {
 	n, err := in.size()
 	if err != nil {
 		return nil, err
@@ -286,7 +295,7 @@ func (c *client) search(ctx context.Context, in searchInput) (any, error) {
 		}
 		q.Set("citation", id)
 	}
-	for key, refs := range map[string][]string{"from": in.From, "to": in.To} {
+	for key, refs := range map[string][]string{"from": in.From, "to": to} {
 		if len(refs) > 10 {
 			return nil, errors.New("maximum 10 names per filter")
 		}
@@ -308,11 +317,42 @@ func (c *client) search(ctx context.Context, in searchInput) (any, error) {
 			q.Set(k, strconv.FormatBool(*v))
 		}
 	}
+	return q, nil
+}
+
+func (c *client) search(ctx context.Context, in searchInput) (any, error) {
+	q, err := c.searchQuery(ctx, in.searchFilters, in.To)
+	if err != nil {
+		return nil, err
+	}
+	return c.searchResults(ctx, q, in.Offset)
+}
+
+func (c *client) searchMentions(ctx context.Context, in mentionSearchInput) (any, error) {
+	q, err := c.searchQuery(ctx, in.searchFilters, nil)
+	if err != nil {
+		return nil, err
+	}
+	id, err := c.userID(ctx, in.User)
+	if err != nil {
+		return nil, err
+	}
+	var profile struct{ Groups []string }
+	if err := c.get(ctx, "/users/"+id, nil, &profile); err != nil {
+		return nil, err
+	}
+	// traQ ORs repeated "to" values. Keep all memberships in a single query
+	// so a post mentioning multiple targets counts only once across pages.
+	q["to"] = append([]string{id}, profile.Groups...)
+	return c.searchResults(ctx, q, in.Offset)
+}
+
+func (c *client) searchResults(ctx context.Context, q url.Values, offset int) (object, error) {
 	var result hits
 	if err := c.get(ctx, "/messages", q, &result); err != nil {
 		return nil, err
 	}
-	next := in.Offset + len(result.Items)
+	next := offset + len(result.Items)
 	out := listResult(c.render(ctx, result.Items, 1000), next < min(10000, result.Total) && len(result.Items) > 0, next)
 	out["totalHits"] = result.Total
 	return out, nil
@@ -320,6 +360,7 @@ func (c *client) search(ctx context.Context, in searchInput) (any, error) {
 
 func (t tools) messageTools() {
 	tool(t, "search_messages", "Full-text search public messages or a specific Bot DM. Use citation for replies and get_message for full text. Time filters include relative dates like -7d.", read, t.search)
+	tool(t, "search_mentions", "Find direct mentions of a user and mentions of any of their current groups, even before they joined. Searches public messages or a specified Bot DM. No default time limit. Use nextOffset to page.", read, t.searchMentions)
 	tool(t, "list_messages", "Read a channel or an existing Bot DM. Newest first. For stable pagination reuse the returned since and until with nextOffset as offset.", read, t.history)
 	tool(t, "get_message", "Read a full message by ID or link. Set raw for unmodified Markdown before editing.", read, func(ctx context.Context, in getMessage) (any, error) {
 		m, err := t.one(ctx, in.Message)
